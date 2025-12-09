@@ -198,6 +198,40 @@ app.put("/api/users/:id/status", verifyToken, requireRole("admin"), async (req, 
   res.json({ message: "Status updated" });
 });
 
+// ++++++++++++++++++++
+
+// Get all pending requests
+app.get("/donation-requests", async (req, res) => {
+  try {
+    const requests = await db
+      .collection("donationRequests")
+      .find({ status: "pending" })
+      .toArray();
+
+    res.json(requests);
+  } catch (error) {
+    res.status(500).json({ message: "Server Error" });
+  }
+});
+
+// Get Single Request Details
+app.get("/donation-requests/:id", async (req, res) => {
+  try {
+    const id = req.params.id;
+    const request = await db
+      .collection("donationRequests")
+      .findOne({ _id: new ObjectId(id) });
+
+    if (!request)
+      return res.status(404).json({ message: "Request not found" });
+
+    res.json(request);
+  } catch (error) {
+    res.status(500).json({ message: "Server Error" });
+  }
+});
+
+
 // Placeholder: Volunteer donation request creation
 app.post("/api/donation-requests", verifyToken, requireRole("volunteer", "admin"), async (req, res) => {
   res.json({ message: "Donation request created (placeholder)" });
