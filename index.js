@@ -8,43 +8,37 @@ const cors = require('cors');
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// Middleware
+// -------------------- MIDDLEWARE --------------------
 app.use(express.json());
-app.use(cors());
 
-// DB credentials from .env
+// CORS configuration for frontend
+app.use(cors({
+  origin: "http://localhost:5173", // frontend URL
+  credentials: true
+}));
+
+// -------------------- DB CONNECTION --------------------
 const DB_USER = process.env.DB_USER;
 const DB_PASSWORD = process.env.DB_PASSWORD;
-
 if (!DB_USER || !DB_PASSWORD) {
   console.error("DB_USER or DB_PASSWORD missing in .env");
   process.exit(1);
 }
 
-// Build MongoDB URI (directly)
 const MONGO_URI = `mongodb+srv://${DB_USER}:${DB_PASSWORD}@cluster0.n063kih.mongodb.net/blood_donation_db?retryWrites=true&w=majority`;
 
-// JWT secret
-const JWT_SECRET = process.env.JWT_SECRET;
-if (!JWT_SECRET) {
-  console.error("JWT_SECRET missing in .env");
-  process.exit(1);
-}
+const client = new MongoClient(MONGO_URI);
+let db, usersCollection, donationRequestsCollection;
 
-// MongoDB client
-const client = new MongoClient(MONGO_URI); // v5+ no options needed
-let usersCollection;
-
-// Start server and connect to DB
 async function start() {
   try {
     await client.connect();
     console.log("MongoDB connected ✅");
-
-    const db = client.db("blood_donation_db");
+    db = client.db("blood_donation_db");
     usersCollection = db.collection("users");
+    donationRequestsCollection = db.collection("donationRequests");
 
-    // ensure email uniqueness
+    // Ensure email uniqueness
     await usersCollection.createIndex({ email: 1 }, { unique: true });
 
     app.listen(PORT, () => console.log(`Server running on port ${PORT} 🚀`));
@@ -55,14 +49,17 @@ async function start() {
 }
 start();
 
-/** ----------------- HELPERS ----------------- **/
+// -------------------- JWT HELPERS --------------------
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  console.error("JWT_SECRET missing in .env");
+  process.exit(1);
+}
 
-// Create JWT
 function createToken(payload) {
   return jwt.sign(payload, JWT_SECRET, { expiresIn: '7d' });
 }
 
-// Verify JWT middleware
 function verifyToken(req, res, next) {
   const authHeader = req.headers.authorization;
   if (!authHeader) return res.status(401).json({ message: "Missing auth token" });
@@ -77,7 +74,6 @@ function verifyToken(req, res, next) {
   }
 }
 
-// Role-based access middleware
 function requireRole(...roles) {
   return (req, res, next) => {
     if (!req.user || !roles.includes(req.user.role)) return res.status(403).json({ message: "Forbidden" });
@@ -85,11 +81,12 @@ function requireRole(...roles) {
   };
 }
 
-/** ----------------- ROUTES ----------------- **/
+// -------------------- ROUTES --------------------
 
 // Health check
 app.get("/", (req, res) => res.send("Blood donation API running ✔️"));
 
+// ---------- AUTH ----------
 // Register
 app.post("/api/auth/register", async (req, res) => {
   try {
@@ -98,14 +95,12 @@ app.post("/api/auth/register", async (req, res) => {
     if (!email || !name || !bloodGroup || !district || !upazila || !password || !confirm_password) {
       return res.status(400).json({ message: "Missing required fields" });
     }
-
     if (password !== confirm_password) return res.status(400).json({ message: "Passwords do not match" });
 
     const existing = await usersCollection.findOne({ email: email.toLowerCase() });
     if (existing) return res.status(409).json({ message: "Email already exists" });
 
     const hashedPassword = await bcrypt.hash(password, 10);
-
     const userDoc = {
       email: email.toLowerCase(),
       name,
@@ -170,13 +165,31 @@ app.get("/api/auth/me", verifyToken, async (req, res) => {
   res.json({ user });
 });
 
-// ADMIN: get all users
+// ---------- ADMIN ROUTES ----------
 app.get("/api/users", verifyToken, requireRole("admin"), async (req, res) => {
   const users = await usersCollection.find({}, { projection: { password: 0 } }).toArray();
   res.json({ users });
 });
 
-// ADMIN: update user role
+// ++++++++++++++++++
+// TEMP: Make admin without authentication (only first time)
+// WARNING: Remove after your first admin is created!
+app.put("/api/users/:id/make-admin", async (req, res) => {
+  const userId = req.params.id;
+
+  const result = await usersCollection.updateOne(
+    { _id: new ObjectId(userId) },
+    { $set: { role: "admin" } }
+  );
+
+  if (result.modifiedCount === 0) {
+    return res.status(404).json({ message: "User not found" });
+  }
+
+  res.json({ message: "User has been promoted to Admin 🚀" });
+});
+
+
 app.put("/api/users/:id/role", verifyToken, requireRole("admin"), async (req, res) => {
   const { role } = req.body;
   if (!["admin", "donor", "volunteer"].includes(role)) return res.status(400).json({ message: "Invalid role" });
@@ -187,7 +200,6 @@ app.put("/api/users/:id/role", verifyToken, requireRole("admin"), async (req, re
   res.json({ message: "Role updated" });
 });
 
-// ADMIN: update user status
 app.put("/api/users/:id/status", verifyToken, requireRole("admin"), async (req, res) => {
   const { status } = req.body;
   if (!["active", "blocked"].includes(status)) return res.status(400).json({ message: "Invalid status" });
@@ -198,41 +210,54 @@ app.put("/api/users/:id/status", verifyToken, requireRole("admin"), async (req, 
   res.json({ message: "Status updated" });
 });
 
-// ++++++++++++++++++++
+// ---------- DONATION REQUESTS ----------
 
-// Get all pending requests
-app.get("/donation-requests", async (req, res) => {
+// Create donation request (any logged-in user)
+app.post("/api/donation-requests", verifyToken, async (req, res) => {
   try {
-    const requests = await db
-      .collection("donationRequests")
-      .find({ status: "pending" })
-      .toArray();
+    const { recipientName, location, bloodGroup, date, time } = req.body;
+    if (!recipientName || !location || !bloodGroup || !date || !time)
+      return res.status(400).json({ message: "Missing fields" });
 
-    res.json(requests);
-  } catch (error) {
-    res.status(500).json({ message: "Server Error" });
+    const doc = {
+      recipientName,
+      location,
+      bloodGroup,
+      date,
+      time,
+      status: "pending",
+      requestedBy: req.user.id,
+      createdAt: new Date()
+    };
+
+    const result = await donationRequestsCollection.insertOne(doc);
+    res.status(201).json({ message: "Donation request created", requestId: result.insertedId });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: "Server error" });
   }
 });
 
-// Get Single Request Details
-app.get("/donation-requests/:id", async (req, res) => {
+// Get all pending donation requests
+app.get("/api/donation-requests", async (req, res) => {
+  try {
+    const requests = await donationRequestsCollection.find({ status: "pending" }).toArray();
+    res.json(requests);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: "Server error" });
+  }
+});
+
+// Get single donation request
+app.get("/api/donation-requests/:id", async (req, res) => {
   try {
     const id = req.params.id;
-    const request = await db
-      .collection("donationRequests")
-      .findOne({ _id: new ObjectId(id) });
-
-    if (!request)
-      return res.status(404).json({ message: "Request not found" });
-
+    const request = await donationRequestsCollection.findOne({ _id: new ObjectId(id) });
+    if (!request) return res.status(404).json({ message: "Request not found" });
     res.json(request);
-  } catch (error) {
-    res.status(500).json({ message: "Server Error" });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: "Server error" });
   }
-});
-
-
-// Placeholder: Volunteer donation request creation
-app.post("/api/donation-requests", verifyToken, requireRole("volunteer", "admin"), async (req, res) => {
-  res.json({ message: "Donation request created (placeholder)" });
 });
