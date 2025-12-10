@@ -11,7 +11,6 @@ const PORT = process.env.PORT || 5000;
 // -------------------- MIDDLEWARE --------------------
 app.use(express.json());
 
-// CORS configuration for frontend
 app.use(cors({
   origin: "http://localhost:5173", // frontend URL
   credentials: true
@@ -26,8 +25,8 @@ if (!DB_USER || !DB_PASSWORD) {
 }
 
 const MONGO_URI = `mongodb+srv://${DB_USER}:${DB_PASSWORD}@cluster0.n063kih.mongodb.net/blood_donation_db?retryWrites=true&w=majority`;
-
 const client = new MongoClient(MONGO_URI);
+
 let db, usersCollection, donationRequestsCollection;
 
 async function start() {
@@ -38,7 +37,6 @@ async function start() {
     usersCollection = db.collection("users");
     donationRequestsCollection = db.collection("donationRequests");
 
-    // Ensure email uniqueness
     await usersCollection.createIndex({ email: 1 }, { unique: true });
 
     app.listen(PORT, () => console.log(`Server running on port ${PORT} 🚀`));
@@ -82,7 +80,6 @@ function requireRole(...roles) {
 }
 
 // -------------------- ROUTES --------------------
-
 // Health check
 app.get("/", (req, res) => res.send("Blood donation API running ✔️"));
 
@@ -101,6 +98,7 @@ app.post("/api/auth/register", async (req, res) => {
     if (existing) return res.status(409).json({ message: "Email already exists" });
 
     const hashedPassword = await bcrypt.hash(password, 10);
+
     const userDoc = {
       email: email.toLowerCase(),
       name,
@@ -115,9 +113,20 @@ app.post("/api/auth/register", async (req, res) => {
     };
 
     const result = await usersCollection.insertOne(userDoc);
-    const token = createToken({ id: result.insertedId.toString(), role: "donor", status: "active" });
 
-    res.status(201).json({ message: "User registered", token });
+    const newUser = await usersCollection.findOne(
+      { _id: result.insertedId },
+      { projection: { password: 0 } }
+    );
+
+    const token = createToken({ id: newUser._id.toString(), role: newUser.role, status: newUser.status });
+
+    res.status(201).json({
+      message: "User registered",
+      token,
+      user: newUser,
+    });
+
   } catch (err) {
     console.error(err);
     if (err.code === 11000) return res.status(409).json({ message: "Email already in use" });
@@ -166,29 +175,67 @@ app.get("/api/auth/me", verifyToken, async (req, res) => {
 });
 
 // ---------- ADMIN ROUTES ----------
+// Get all users
 app.get("/api/users", verifyToken, requireRole("admin"), async (req, res) => {
   const users = await usersCollection.find({}, { projection: { password: 0 } }).toArray();
   res.json({ users });
 });
 
-// ++++++++++++++++++
-// TEMP: Make admin without authentication (only first time)
-// WARNING: Remove after your first admin is created!
+// Get admin stats
+app.get("/api/admin/stats", verifyToken, requireRole("admin"), async (req, res) => {
+  try {
+    const totalUsers = await usersCollection.countDocuments({ role: { $in: ["donor", "volunteer"] } });
+    const totalRequests = await donationRequestsCollection.countDocuments();
+    const totalFunds = await usersCollection.aggregate([
+      { $match: { funds: { $exists: true } } },
+      { $group: { _id: null, total: { $sum: "$funds" } } }
+    ]).toArray();
+
+    res.json({
+      totalUsers,
+      totalRequests,
+      totalFunds: totalFunds[0]?.total || 0
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: "Server error" });
+  }
+});
+
+// Update donation request status (admin only)
+app.put("/api/donation-requests/:id", verifyToken, requireRole("admin"), async (req, res) => {
+  try {
+    const { status } = req.body;
+    if (!["pending", "approved", "rejected", "inprogress", "done", "canceled"].includes(status)) {
+      return res.status(400).json({ message: "Invalid status" });
+    }
+
+    const requestId = req.params.id;
+
+    const result = await donationRequestsCollection.updateOne(
+      { _id: new ObjectId(requestId) },
+      { $set: { status } }
+    );
+
+    if (result.matchedCount === 0) return res.status(404).json({ message: "Donation request not found" });
+
+    res.json({ message: `Request ${status} successfully` });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ message: "Server error" });
+  }
+});
+
+// ---------- USER MANAGEMENT ----------
 app.put("/api/users/:id/make-admin", async (req, res) => {
   const userId = req.params.id;
-
   const result = await usersCollection.updateOne(
     { _id: new ObjectId(userId) },
     { $set: { role: "admin" } }
   );
-
-  if (result.modifiedCount === 0) {
-    return res.status(404).json({ message: "User not found" });
-  }
-
+  if (result.modifiedCount === 0) return res.status(404).json({ message: "User not found" });
   res.json({ message: "User has been promoted to Admin 🚀" });
 });
-
 
 app.put("/api/users/:id/role", verifyToken, requireRole("admin"), async (req, res) => {
   const { role } = req.body;
@@ -211,8 +258,6 @@ app.put("/api/users/:id/status", verifyToken, requireRole("admin"), async (req, 
 });
 
 // ---------- DONATION REQUESTS ----------
-
-// Create donation request (any logged-in user)
 app.post("/api/donation-requests", verifyToken, async (req, res) => {
   try {
     const { recipientName, location, bloodGroup, date, time } = req.body;
@@ -238,10 +283,10 @@ app.post("/api/donation-requests", verifyToken, async (req, res) => {
   }
 });
 
-// Get all pending donation requests
-app.get("/api/donation-requests", async (req, res) => {
+// Get all donation requests
+app.get("/api/donation-requests", verifyToken, requireRole("admin"), async (req, res) => {
   try {
-    const requests = await donationRequestsCollection.find({ status: "pending" }).toArray();
+    const requests = await donationRequestsCollection.find({}).toArray();
     res.json(requests);
   } catch (err) {
     console.error(err);
@@ -250,7 +295,7 @@ app.get("/api/donation-requests", async (req, res) => {
 });
 
 // Get single donation request
-app.get("/api/donation-requests/:id", async (req, res) => {
+app.get("/api/donation-requests/:id", verifyToken, async (req, res) => {
   try {
     const id = req.params.id;
     const request = await donationRequestsCollection.findOne({ _id: new ObjectId(id) });
